@@ -1,22 +1,51 @@
 package diskdeduplicator
 
 import org.junit.jupiter.api.io.TempDir
+import org.junit.jupiter.api.Assumptions.assumeTrue
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import picocli.CommandLine
-import java.io.PrintWriter
-import java.io.StringWriter
+import java.io.IOException
+import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystems
+import java.nio.file.FileSystemException
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermission
 import java.time.Instant
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class DiskDeduplicatorTest {
     @TempDir
     lateinit var temp: Path
+
+    private val records = mutableListOf<LogRecord>()
+    private val logHandler = object : Handler() {
+        override fun publish(record: LogRecord) { records.add(record) }
+        override fun flush() {}
+        override fun close() {}
+    }
+
+    @BeforeEach
+    fun captureLogs() {
+        Logger.getLogger(DiskDeduplicator::class.java.name).addHandler(logHandler)
+    }
+
+    @AfterEach
+    fun stopCapturingLogs() {
+        Logger.getLogger(DiskDeduplicator::class.java.name).removeHandler(logHandler)
+    }
 
     @Test
     fun `matches only supported media with both the same creation time and size`() {
@@ -38,6 +67,9 @@ class DiskDeduplicatorTest {
             fixture(nested.resolve("larger.jpg"), "four")
             fixture(nested.resolve("newer.jpeg"), "one", later)
             fixture(nested.resolve("excluded.txt"), "one")
+            fixture(nested.resolve("source.ts"), "one")
+            fixture(nested.resolve("source-copy.TS"), "one")
+            fixture(nested.resolve("extensionless"), "one")
 
             assertEquals(listOf(DuplicateGroup(3, listOf(first, second, third))), findDuplicates(root))
         }
@@ -49,11 +81,13 @@ class DiskDeduplicatorTest {
         val nested = Files.createDirectories(root.resolve("sub & folder"))
         val first = Files.writeString(root.resolve("a.HEIC"), "photo")
         val second = Files.createLink(nested.resolve("copy [1].heic"), first)
+        Files.createLink(root.resolve("source.ts"), first)
+        Files.createLink(nested.resolve("source-copy.TS"), first)
         val report = temp.resolve("duplicates.md")
-        val errors = StringWriter()
-        val cli = CommandLine(DiskDeduplicator()).setErr(PrintWriter(errors)).setOut(PrintWriter(StringWriter()))
+        val cli = CommandLine(DiskDeduplicator())
 
         assertEquals(0, cli.execute("-tf", root.toString(), "-rf", report.toString()))
+        assertTrue(records.any { it.level == Level.INFO && it.message.contains("Wrote 1 duplicate group(s)") })
         val originalReport = """
             # a.HEIC (5 bytes)
 
@@ -72,9 +106,61 @@ class DiskDeduplicatorTest {
         assertEquals(originalReport, decodedReport)
 
         assertEquals(CommandLine.ExitCode.SOFTWARE, cli.execute("--top-folder", root.toString(), "--report-file", report.toString()))
-        assertTrue(errors.toString().contains("Report already exists"))
+        assertTrue(records.any { it.level == Level.SEVERE && it.message.contains("Report already exists") })
         assertEquals(reportText, Files.readString(report))
         assertEquals("photo", Files.readString(first))
         assertEquals("photo", Files.readString(second))
+    }
+
+    @Test
+    fun `permission failures are warned and unrelated failures remain fatal`() {
+        val skipped = mutableListOf<Path>()
+        val visitor = MediaVisitor(temp) { path, _ -> skipped.add(path) }
+        val denied = temp.resolve("denied")
+        val restricted = temp.resolve("restricted")
+        assertEquals(FileVisitResult.CONTINUE, visitor.visitFileFailed(denied, AccessDeniedException(denied.toString())))
+        assertEquals(
+            FileVisitResult.CONTINUE,
+            visitor.postVisitDirectory(restricted, FileSystemException(restricted.toString(), null, "Operation not permitted")),
+        )
+        val first = Files.writeString(temp.resolve("a.jpg"), "photo")
+        val second = Files.createLink(temp.resolve("b.jpg"), first)
+        visitor.visitFile(first, Files.readAttributes(first, BasicFileAttributes::class.java))
+        visitor.visitFile(second, Files.readAttributes(second, BasicFileAttributes::class.java))
+        assertEquals(listOf(denied, restricted), skipped)
+        assertEquals(listOf(DuplicateGroup(5, listOf(first, second))), visitor.duplicates())
+        assertFailsWith<AccessDeniedException> { visitor.visitFileFailed(temp, AccessDeniedException(temp.toString())) }
+        assertFailsWith<IOException> { visitor.visitFileFailed(temp.resolve("broken"), IOException("disk error")) }
+    }
+
+    @Test
+    fun `inaccessible subtree is reported while accessible duplicates are included`() {
+        assumeTrue(Files.getFileStore(temp).supportsFileAttributeView("posix"))
+        val root = Files.createDirectory(temp.resolve("media"))
+        val blocked = Files.createDirectory(root.resolve("blocked"))
+        val first = Files.writeString(root.resolve("a.jpg"), "photo")
+        Files.createLink(root.resolve("b.jpg"), first)
+        val report = temp.resolve("report.md")
+        val originalPermissions = Files.getPosixFilePermissions(blocked)
+        try {
+            Files.setPosixFilePermissions(blocked, emptySet<PosixFilePermission>())
+            val denied = try {
+                Files.newDirectoryStream(blocked).use { it.iterator().hasNext() }
+                false
+            } catch (_: AccessDeniedException) {
+                true
+            }
+            assumeTrue(denied, "The current user can still read the directory")
+            val cli = CommandLine(DiskDeduplicator())
+            assertEquals(0, cli.execute("-tf", root.toString(), "-rf", report.toString()))
+            assertTrue(records.any { it.level == Level.WARNING && it.message.contains("Skipped $blocked") })
+            val content = Files.readString(report)
+            assertTrue(content.contains("This report is incomplete"))
+            assertTrue(content.contains(blocked.toString().replace("_", "&#95;")))
+            assertTrue(content.contains("# a.jpg (5 bytes)"))
+            assertTrue(content.contains("b.jpg"))
+        } finally {
+            Files.setPosixFilePermissions(blocked, originalPermissions)
+        }
     }
 }

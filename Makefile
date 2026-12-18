@@ -14,4 +14,4 @@ run:
 	./gradlew run --args="-tf \"$$TOP_FOLDER\" -rf \"$$REPORT_FILE\""
 
 run-home:
-	./gradlew run --args="-tf ~ -rf \"$$REPORT_FILE\""
+	./gradlew run --args="-tf $$HOME -rf \"$$REPORT_FILE\"" -stacktrace

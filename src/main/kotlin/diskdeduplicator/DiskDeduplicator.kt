@@ -2,12 +2,12 @@ package diskdeduplicator
 
 import picocli.CommandLine
 import picocli.CommandLine.Command
-import picocli.CommandLine.Model.CommandSpec
 import picocli.CommandLine.Option
-import picocli.CommandLine.Spec
 import java.io.IOException
 import java.io.Writer
+import java.nio.file.AccessDeniedException
 import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileSystemException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -18,6 +18,7 @@ import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.Callable
+import java.util.logging.Logger
 import kotlin.system.exitProcess
 
 @Command(
@@ -33,29 +34,33 @@ internal class DiskDeduplicator : Callable<Int> {
     @Option(names = ["-rf", "--report-file"], defaultValue = "report.md", paramLabel = "FILE", description = ["New Markdown report (default: \${DEFAULT-VALUE})."])
     private lateinit var reportFile: Path
 
-    @Spec
-    private lateinit var spec: CommandSpec
-
     override fun call(): Int {
-        val console = spec.commandLine()
         val root = topFolder.toAbsolutePath()
         val report = reportFile.toAbsolutePath()
         return try {
             if (!Files.readAttributes(root, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isDirectory) {
-                console.err.println("Top folder must be a directory, not a file or symbolic link: $root")
+                logger.severe("Top folder must be a directory, not a file or symbolic link: $root")
                 return CommandLine.ExitCode.USAGE
             }
-            val groups = findDuplicates(root)
-            Files.newBufferedWriter(report, CREATE_NEW, WRITE).use { writeReport(it, groups) }
-            console.out.println("Wrote ${groups.size} duplicate group(s) to $report")
+            val skipped = mutableListOf<Path>()
+            val groups = findDuplicates(root) { path, error ->
+                skipped.add(path)
+                logger.warning("Skipped $path: ${error.message ?: error}. The report will be incomplete.")
+            }
+            Files.newBufferedWriter(report, CREATE_NEW, WRITE).use { writeReport(it, groups, skipped) }
+            logger.info("Wrote ${groups.size} duplicate group(s) to $report")
             CommandLine.ExitCode.OK
         } catch (_: FileAlreadyExistsException) {
-            console.err.println("Report already exists and was not overwritten: $report")
+            logger.severe("Report already exists and was not overwritten: $report")
             CommandLine.ExitCode.SOFTWARE
         } catch (error: IOException) {
-            console.err.println("Could not complete the report: ${error.message ?: error}")
+            logger.severe("Could not complete the report: ${error.message ?: error}")
             CommandLine.ExitCode.SOFTWARE
         }
+    }
+
+    private companion object {
+        val logger: Logger = Logger.getLogger(DiskDeduplicator::class.java.name)
     }
 }
 
@@ -64,31 +69,56 @@ private val mediaExtensions = setOf(
     "tif", "tiff", "bmp", "ico", "svg", "jxl", "jp2", "j2k", "dng", "cr2", "cr3", "nef",
     "nrw", "arw", "raf", "orf", "rw2", "pef", "srw", "raw",
     "mov", "mp4", "m4v", "mkv", "avi", "webm", "wmv", "mpg", "mpeg", "mpe", "m2v",
-    "ts", "mts", "m2ts", "3gp", "3g2", "flv", "f4v", "vob", "ogv", "asf", "rm", "rmvb",
+    "mts", "m2ts", "3gp", "3g2", "flv", "f4v", "vob", "ogv", "asf", "rm", "rmvb",
 )
 
 private data class FileIdentity(val creationTime: FileTime, val size: Long)
 
 internal data class DuplicateGroup(val size: Long, val files: List<Path>)
 
-internal fun findDuplicates(root: Path): List<DuplicateGroup> {
-    val matches = mutableMapOf<FileIdentity, MutableList<Path>>()
-    Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
-        override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-            if (attrs.isRegularFile && file.fileName.toString().substringAfterLast('.', "").lowercase() in mediaExtensions) {
-                val identity = FileIdentity(attrs.creationTime(), attrs.size())
-                matches.getOrPut(identity, ::mutableListOf).add(file)
-            }
-            return FileVisitResult.CONTINUE
+internal fun findDuplicates(root: Path, warn: (Path, IOException) -> Unit = { _, error -> throw error }): List<DuplicateGroup> {
+    val visitor = MediaVisitor(root, warn)
+    Files.walkFileTree(root, visitor)
+    return visitor.duplicates()
+}
+
+internal class MediaVisitor(private val root: Path, private val warn: (Path, IOException) -> Unit) : SimpleFileVisitor<Path>() {
+    private val matches = mutableMapOf<FileIdentity, MutableList<Path>>()
+
+    override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+        if (attrs.isRegularFile && file.fileName.toString().substringAfterLast('.', "").lowercase() in mediaExtensions) {
+            val identity = FileIdentity(attrs.creationTime(), attrs.size())
+            matches.getOrPut(identity, ::mutableListOf).add(file)
         }
-    })
-    return matches.entries
+        return FileVisitResult.CONTINUE
+    }
+
+    override fun visitFileFailed(file: Path, error: IOException): FileVisitResult = handleFailure(file, error)
+
+    override fun postVisitDirectory(dir: Path, error: IOException?): FileVisitResult =
+        if (error == null) FileVisitResult.CONTINUE else handleFailure(dir, error)
+
+    private fun handleFailure(path: Path, error: IOException): FileVisitResult {
+        val permissionDenied = error is AccessDeniedException ||
+            (error is FileSystemException && error.reason == "Operation not permitted")
+        if (path == root || !permissionDenied) throw error
+        warn(path, error)
+        return FileVisitResult.CONTINUE
+    }
+
+    fun duplicates(): List<DuplicateGroup> = matches.entries
         .filter { it.value.size > 1 }
         .map { (identity, files) -> DuplicateGroup(identity.size, files.sortedBy(Path::toString)) }
         .sortedBy { it.files.first().toString() }
 }
 
-private fun writeReport(writer: Writer, groups: List<DuplicateGroup>) {
+private fun writeReport(writer: Writer, groups: List<DuplicateGroup>, skipped: List<Path>) {
+    if (skipped.isNotEmpty()) {
+        writer.appendLine("**Warning: This report is incomplete. Access was denied to:**")
+        writer.appendLine()
+        skipped.forEach { writer.appendLine("- ${markdownText(it.toString())}") }
+        writer.appendLine()
+    }
     if (groups.isEmpty()) {
         writer.write("No duplicate photos or videos found.\n")
         return
