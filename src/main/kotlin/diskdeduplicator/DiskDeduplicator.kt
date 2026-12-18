@@ -21,6 +21,9 @@ import java.util.concurrent.Callable
 import java.util.logging.Logger
 import kotlin.system.exitProcess
 
+private const val BYTES_PER_MEGABYTE = 1_000_000L
+private const val DEFAULT_MINIMAL_SIZE_MB = 10L
+
 @Command(
     name = "disk-deduplicator",
     mixinStandardHelpOptions = true,
@@ -34,7 +37,20 @@ internal class DiskDeduplicator : Callable<Int> {
     @Option(names = ["-rf", "--report-file"], defaultValue = "report.md", paramLabel = "FILE", description = ["New Markdown report (default: \${DEFAULT-VALUE})."])
     private lateinit var reportFile: Path
 
+    @Option(
+        names = ["-ms", "--minimal-size"],
+        defaultValue = "$DEFAULT_MINIMAL_SIZE_MB",
+        paramLabel = "MB",
+        description = ["Minimum file size in whole megabytes (1 MB = 1,000,000 bytes; default: \${DEFAULT-VALUE})."],
+    )
+    private var minimalSizeMb = DEFAULT_MINIMAL_SIZE_MB
+
     override fun call(): Int {
+        val maxSizeMb = Long.MAX_VALUE / BYTES_PER_MEGABYTE
+        if (minimalSizeMb !in 0..maxSizeMb) {
+            logger.severe("--minimal-size must be between 0 and $maxSizeMb MB.")
+            return CommandLine.ExitCode.USAGE
+        }
         val root = topFolder.toAbsolutePath()
         val report = reportFile.toAbsolutePath()
         return try {
@@ -43,7 +59,7 @@ internal class DiskDeduplicator : Callable<Int> {
                 return CommandLine.ExitCode.USAGE
             }
             val skipped = mutableListOf<Path>()
-            val groups = findDuplicates(root) { path, error ->
+            val groups = findDuplicates(root, minimalSizeMb * BYTES_PER_MEGABYTE) { path, error ->
                 skipped.add(path)
                 logger.warning("Skipped $path: ${error.message ?: error}. The report will be incomplete.")
             }
@@ -76,17 +92,27 @@ private data class FileIdentity(val creationTime: FileTime, val size: Long)
 
 internal data class DuplicateGroup(val size: Long, val files: List<Path>)
 
-internal fun findDuplicates(root: Path, warn: (Path, IOException) -> Unit = { _, error -> throw error }): List<DuplicateGroup> {
-    val visitor = MediaVisitor(root, warn)
+internal fun findDuplicates(
+    root: Path,
+    minimalSizeBytes: Long,
+    warn: (Path, IOException) -> Unit = { _, error -> throw error },
+): List<DuplicateGroup> {
+    val visitor = MediaVisitor(root, minimalSizeBytes, warn)
     Files.walkFileTree(root, visitor)
     return visitor.duplicates()
 }
 
-internal class MediaVisitor(private val root: Path, private val warn: (Path, IOException) -> Unit) : SimpleFileVisitor<Path>() {
+internal class MediaVisitor(
+    private val root: Path,
+    private val minimalSizeBytes: Long,
+    private val warn: (Path, IOException) -> Unit,
+) : SimpleFileVisitor<Path>() {
     private val matches = mutableMapOf<FileIdentity, MutableList<Path>>()
 
     override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-        if (attrs.isRegularFile && file.fileName.toString().substringAfterLast('.', "").lowercase() in mediaExtensions) {
+        if (attrs.isRegularFile && attrs.size() >= minimalSizeBytes &&
+            file.fileName.toString().substringAfterLast('.', "").lowercase() in mediaExtensions
+        ) {
             val identity = FileIdentity(attrs.creationTime(), attrs.size())
             matches.getOrPut(identity, ::mutableListOf).add(file)
         }

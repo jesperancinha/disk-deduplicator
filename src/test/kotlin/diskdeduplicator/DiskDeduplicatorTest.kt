@@ -24,6 +24,7 @@ import java.util.logging.Logger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DiskDeduplicatorTest {
@@ -71,8 +72,40 @@ class DiskDeduplicatorTest {
             fixture(nested.resolve("source-copy.TS"), "one")
             fixture(nested.resolve("extensionless"), "one")
 
-            assertEquals(listOf(DuplicateGroup(3, listOf(first, second, third))), findDuplicates(root))
+            assertEquals(listOf(DuplicateGroup(3, listOf(first, second, third))), findDuplicates(root, minimalSizeBytes = 0))
         }
+    }
+
+    @Test
+    fun `minimum size is inclusive and configurable in megabytes`() {
+        val root = Files.createDirectory(temp.resolve("media"))
+        val below = Files.write(root.resolve("below.jpg"), ByteArray(9_999_999))
+        Files.createLink(root.resolve("below-copy.jpg"), below)
+        val exact = Files.write(root.resolve("exact.mp4"), ByteArray(10_000_000))
+        Files.createLink(root.resolve("exact-copy.mp4"), exact)
+
+        fun report(name: String, vararg options: String): String {
+            val output = temp.resolve("$name.md")
+            assertEquals(0, CommandLine(DiskDeduplicator()).execute("-tf", root.toString(), "-rf", output.toString(), *options))
+            return Files.readString(output)
+        }
+
+        val defaultReport = report("default")
+        assertTrue(defaultReport.contains("exact.mp4"))
+        assertFalse(defaultReport.contains("below.jpg"))
+        assertTrue(report("lower", "-ms", "9").contains("below.jpg"))
+        assertEquals("No duplicate photos or videos found.\n", report("higher", "--minimal-size", "11"))
+    }
+
+    @Test
+    fun `rejects minimum sizes outside the supported range`() {
+        val report = temp.resolve("invalid.md")
+        for (size in listOf("-1", Long.MAX_VALUE.toString())) {
+            val cli = CommandLine(DiskDeduplicator())
+            assertEquals(CommandLine.ExitCode.USAGE, cli.execute("-tf", temp.toString(), "-rf", report.toString(), "-ms", size))
+        }
+        assertEquals(2, records.count { it.level == Level.SEVERE && it.message.startsWith("--minimal-size must be") })
+        assertFalse(Files.exists(report))
     }
 
     @Test
@@ -86,7 +119,7 @@ class DiskDeduplicatorTest {
         val report = temp.resolve("duplicates.md")
         val cli = CommandLine(DiskDeduplicator())
 
-        assertEquals(0, cli.execute("-tf", root.toString(), "-rf", report.toString()))
+        assertEquals(0, cli.execute("-tf", root.toString(), "-rf", report.toString(), "-ms", "0"))
         assertTrue(records.any { it.level == Level.INFO && it.message.contains("Wrote 1 duplicate group(s)") })
         val originalReport = """
             # a.HEIC (5 bytes)
@@ -115,7 +148,7 @@ class DiskDeduplicatorTest {
     @Test
     fun `permission failures are warned and unrelated failures remain fatal`() {
         val skipped = mutableListOf<Path>()
-        val visitor = MediaVisitor(temp) { path, _ -> skipped.add(path) }
+        val visitor = MediaVisitor(temp, minimalSizeBytes = 0) { path, _ -> skipped.add(path) }
         val denied = temp.resolve("denied")
         val restricted = temp.resolve("restricted")
         assertEquals(FileVisitResult.CONTINUE, visitor.visitFileFailed(denied, AccessDeniedException(denied.toString())))
@@ -152,7 +185,7 @@ class DiskDeduplicatorTest {
             }
             assumeTrue(denied, "The current user can still read the directory")
             val cli = CommandLine(DiskDeduplicator())
-            assertEquals(0, cli.execute("-tf", root.toString(), "-rf", report.toString()))
+            assertEquals(0, cli.execute("-tf", root.toString(), "-rf", report.toString(), "-ms", "0"))
             assertTrue(records.any { it.level == Level.WARNING && it.message.contains("Skipped $blocked") })
             val content = Files.readString(report)
             assertTrue(content.contains("This report is incomplete"))
